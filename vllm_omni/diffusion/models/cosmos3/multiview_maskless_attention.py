@@ -108,6 +108,40 @@ def _make_vllm_flash_attn_kernel(fa_version: int) -> PassKernel:
     return kernel
 
 
+def cudnn_pass_kernel(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    *,
+    cu_seqlens_q: torch.Tensor,
+    cu_seqlens_k: torch.Tensor,
+    max_seqlen_q: int,
+    max_seqlen_k: int,
+    softmax_scale: float | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """cuDNN ragged (varlen) attention with log-sum-exp, through PyTorch's cuDNN SDPA op.
+
+    Same contract as the FlashAttention pass kernel: packed ``[total, H, D]`` queries,
+    ``[total, H_kv, D]`` keys/values (GQA native), natural-log LSE ``[heads, total_q]``.
+    """
+    out, lse = torch.ops.aten._cudnn_attention_forward(
+        q,
+        k,
+        v,
+        None,
+        cu_seqlens_q,
+        cu_seqlens_k,
+        int(max_seqlen_q),
+        int(max_seqlen_k),
+        True,
+        0.0,
+        False,
+        False,
+        scale=softmax_scale,
+    )[:2]
+    return out, normalize_varlen_lse(lse, q.shape[0], q.shape[1])
+
+
 def torch_reference_pass_kernel(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -140,11 +174,31 @@ def torch_reference_pass_kernel(
 for _version in (2, 3, 4):
     register_pass_kernel(f"fa{_version}", lambda version=_version: _make_vllm_flash_attn_kernel(version))
 register_pass_kernel("torch", lambda: torch_reference_pass_kernel)
+register_pass_kernel("cudnn", lambda: cudnn_pass_kernel)
+
+#: Experiment switch: name of a registered pass kernel (for example ``cudnn``) instead of FlashAttention.
+COSMOS3_MASKLESS_KERNEL_ENV = "VLLM_OMNI_COSMOS3_MASKLESS_KERNEL"
 
 
 @cache
 def resolve_maskless_kernel() -> str:
     """Pin the worker's vLLM-bundled FlashAttention once and log the choice."""
+    import os
+
+    override = os.environ.get(COSMOS3_MASKLESS_KERNEL_ENV)
+    if override:
+        if override not in PASS_KERNELS:
+            raise ValueError(f"{COSMOS3_MASKLESS_KERNEL_ENV}={override!r} is not one of {sorted(PASS_KERNELS)}.")
+        logger.info(
+            "Cosmos3 maskless: GPU=%s kernel=%s (from %s) merge=streaming-fp32 PyTorch=%s CUDA=%s cuDNN=%s",
+            torch.cuda.get_device_name() if torch.cuda.is_available() else "none",
+            override,
+            COSMOS3_MASKLESS_KERNEL_ENV,
+            torch.__version__,
+            torch.version.cuda,
+            torch.backends.cudnn.version(),
+        )
+        return override
     from vllm_omni.diffusion.attention.backends.utils.fa import resolve_vllm_flash_attn_version
 
     fa_version = resolve_vllm_flash_attn_version()
