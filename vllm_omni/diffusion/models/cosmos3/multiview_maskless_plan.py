@@ -19,6 +19,9 @@ partitions that run-level truth table into rectangles:
    L->R and R->L, so a directed pair of distinct views occurs exactly at their
    lowest common ancestor; all rectangles of one depth share one varlen call.
 3. ``caption``: GEN tokens reading their camera's caption (LiDAR reads all).
+   With ``fold_caption`` (the default) there is no caption pass: each
+   same-view segment reads its caption keys and its own tokens as one key
+   segment gathered from the ``[UND | GEN]`` key stream.
 
 A coverage check against the truth table is part of every build.
 """
@@ -26,6 +29,7 @@ A coverage check against the truth table is part of every build.
 from __future__ import annotations
 
 import math
+import os
 from collections.abc import Sequence
 from dataclasses import dataclass
 from itertools import accumulate
@@ -47,6 +51,12 @@ TENSORS_PER_PASS = 5
 #: without a device synchronization and Dynamo never guards on prompt lengths.
 META_MAX_SEQLEN_Q, META_MAX_SEQLEN_K, META_KEYS_FROM_UND, META_IDENTITY_Q, META_IDENTITY_K, META_GEN_TOKENS = range(6)
 META_SIZE = 6
+#: Values of ``meta[META_KEYS_FROM_UND]``: keys from the GEN stream, the UND
+#: stream, or the ``[UND | GEN]`` stream (index ``< num_und`` reads UND).
+KEYS_GEN, KEYS_UND, KEYS_MIXED = range(3)
+#: Fold the caption pass into the same-view pass (one pass less per layer).
+COSMOS3_MASKLESS_FOLD_CAPTION_ENV = "VLLM_OMNI_COSMOS3_MASKLESS_FOLD_CAPTION"
+FOLD_CAPTION = os.environ.get(COSMOS3_MASKLESS_FOLD_CAPTION_ENV, "1") != "0"
 _INT32_LIMIT = 2**31
 
 Segment = tuple[tuple[int, ...], tuple[int, ...]]
@@ -57,7 +67,8 @@ class MasklessPass:
     """One unmasked varlen attention call over gathered query/key rows.
 
     ``q_index`` gathers queries from the packed GEN stream; ``k_index`` gathers
-    keys from the GEN stream, or from the UND stream when ``keys_from_und``.
+    keys from the GEN stream, from the UND stream when ``keys_from_und``, or
+    from the ``[UND | GEN]`` stream when ``keys_mixed``.
     ``segments`` keeps the rectangles in run-table numbering for diagnostics.
     """
 
@@ -69,6 +80,7 @@ class MasklessPass:
     cu_seqlens_k: torch.Tensor
     meta: torch.Tensor
     segments: tuple[Segment, ...]
+    keys_mixed: bool = False
 
     def tensors(self) -> list[torch.Tensor]:
         return [self.q_index, self.k_index, self.cu_seqlens_q, self.cu_seqlens_k, self.meta]
@@ -76,7 +88,7 @@ class MasklessPass:
 
 @dataclass(frozen=True, eq=False)
 class MultiviewMasklessPlan:
-    """Passes in merge order: ``same_view`` first, then cross-view levels, then ``caption``."""
+    """Passes in merge order: ``same_view`` first, then cross-view levels, then ``caption`` (if not folded)."""
 
     num_gen_tokens: int
     num_und_tokens: int
@@ -117,6 +129,7 @@ def _materialize_pass(
     segments: Sequence[Segment],
     *,
     keys_from_und: bool,
+    keys_mixed: bool = False,
     run_starts: torch.Tensor,
     run_lengths: torch.Tensor,
     num_und_tokens: int,
@@ -132,25 +145,29 @@ def _materialize_pass(
     if len(set(query_runs)) != len(query_runs):
         raise ValueError(f"Cosmos3 maskless pass {name!r} would attend a query more than once.")
     q_index = _expand_runs(run_starts, run_lengths, query_runs, num_und_tokens)
-    k_index = _expand_runs(run_starts, run_lengths, key_runs, 0 if keys_from_und else num_und_tokens)
-    key_stream_tokens = num_und_tokens if keys_from_und else num_gen_tokens
+    k_index = _expand_runs(run_starts, run_lengths, key_runs, 0 if keys_from_und or keys_mixed else num_und_tokens)
+    if keys_mixed:
+        key_stream_tokens = num_und_tokens + num_gen_tokens
+    else:
+        key_stream_tokens = num_und_tokens if keys_from_und else num_gen_tokens
     identity_q = q_index.numel() == num_gen_tokens and bool(torch.equal(q_index, torch.arange(num_gen_tokens)))
     identity_k = k_index.numel() == key_stream_tokens and bool(torch.equal(k_index, torch.arange(key_stream_tokens)))
     meta = torch.zeros(META_SIZE, dtype=torch.int64)
     meta[META_MAX_SEQLEN_Q] = max(query_lengths)
     meta[META_MAX_SEQLEN_K] = max(key_lengths)
-    meta[META_KEYS_FROM_UND] = int(keys_from_und)
+    meta[META_KEYS_FROM_UND] = KEYS_MIXED if keys_mixed else KEYS_UND if keys_from_und else KEYS_GEN
     meta[META_IDENTITY_Q] = int(identity_q)
     meta[META_IDENTITY_K] = int(identity_k)
     meta[META_GEN_TOKENS] = num_gen_tokens
     k_index = k_index.to(device)
-    if keys_from_und and k_index.numel() > 1:
+    if (keys_from_und or keys_mixed) and k_index.numel() > 1:
         # The only plan shape that follows the prompt: keep it symbolic so new
         # prompts and both CFG branches reuse one compiled GEN layer.
         torch._dynamo.mark_dynamic(k_index, 0)
     return MasklessPass(
         name=name,
         keys_from_und=keys_from_und,
+        keys_mixed=keys_mixed,
         q_index=q_index.to(device),
         k_index=k_index,
         cu_seqlens_q=_cumulative_offsets(query_lengths).to(device),
@@ -164,14 +181,19 @@ def build_multiview_maskless_plan(
     layout: MultiviewLayout,
     num_und_tokens: int,
     device: torch.device | str,
+    *,
+    fold_caption: bool | None = None,
 ) -> MultiviewMasklessPlan:
     """Partition the exact visibility predicate into unmasked varlen passes.
 
     All planning runs on the host; only the final index tensors move to
     ``device``.  The plan depends on the layout and the real caption lengths,
-    so the caller caches it per request and CFG branch.
+    so the caller caches it per request and CFG branch.  ``fold_caption``
+    (default :data:`FOLD_CAPTION`) merges the caption pass into the same-view pass.
     """
     device = torch.device(device)
+    if fold_caption is None:
+        fold_caption = FOLD_CAPTION
     num_gen_tokens = layout.gen_tokens
     geometry = PaddedAttentionGeometry(num_gen_tokens, num_gen_tokens, num_und_tokens, num_und_tokens)
     metadata = build_multiview_flex_metadata(layout, geometry, "cpu")
@@ -262,14 +284,21 @@ def build_multiview_maskless_plan(
         )
         split(views, runs, key_runs, 0)
 
-    ordered: list[tuple[str, bool, list[Segment]]] = [("same_view", False, same_view_segments)]
-    ordered.extend((f"cross_view_L{depth}", False, segments) for depth, segments in enumerate(levels))
-    if caption_segments:
-        ordered.append(("caption", True, caption_segments))
+    # (name, keys_from_und, keys_mixed, segments)
+    ordered: list[tuple[str, bool, bool, list[Segment]]]
+    if fold_caption and caption_segments:
+        captions = {q_runs: k_runs for q_runs, k_runs in caption_segments}
+        folded = [(runs, captions.get(runs, ()) + runs) for runs, _ in same_view_segments]
+        ordered = [("same_view", False, True, folded)]
+    else:
+        ordered = [("same_view", False, False, same_view_segments)]
+    ordered.extend((f"cross_view_L{depth}", False, False, segments) for depth, segments in enumerate(levels))
+    if caption_segments and not fold_caption:
+        ordered.append(("caption", True, False, caption_segments))
 
     # Coverage: every admitted pair exactly once, nothing else.
     count = torch.zeros_like(allowed, dtype=torch.int64)
-    for _, _, segments in ordered:
+    for _, _, _, segments in ordered:
         for q_runs, k_runs in segments:
             count[q_row_of_run[list(q_runs)][:, None], torch.tensor(k_runs)[None, :]] += 1
     if not torch.equal(count, allowed.to(torch.int64)):
@@ -282,13 +311,14 @@ def build_multiview_maskless_plan(
             name,
             segments,
             keys_from_und=keys_from_und,
+            keys_mixed=keys_mixed,
             run_starts=run_starts,
             run_lengths=run_lengths,
             num_und_tokens=num_und_tokens,
             num_gen_tokens=num_gen_tokens,
             device=device,
         )
-        for name, keys_from_und, segments in ordered
+        for name, keys_from_und, keys_mixed, segments in ordered
     )
     if passes[0].q_index.numel() != num_gen_tokens:
         raise RuntimeError("Cosmos3 maskless same-view pass must cover every GEN row.")

@@ -10,6 +10,10 @@ rows) and evaluates the same arithmetic, in the same order, as the
 lowers ``sigmoid`` to ``tl.sigmoid`` and ``logsigmoid`` through its
 ``minimum(0, x) - log1p(exp(-|x|))`` decomposition with libdevice ``exp`` and
 ``log1p``), so the fused and the chunked merge give bit-identical results.
+
+``gather_mixed_kv`` packs keys and values from the ``[UND | GEN]`` key stream
+(index ``< num_und`` reads ``k_und``/``v_und``) in one launch, without a
+concatenated copy of the GEN keys.
 """
 
 import torch
@@ -111,3 +115,70 @@ def merge_pass_(
         IDENTITY=q_index is None,
         SEED=seed,
     )
+
+
+@triton.jit
+def _gather_mixed_kv_kernel(
+    k_und_ptr,
+    v_und_ptr,
+    k_ptr,
+    v_ptr,
+    index_ptr,
+    k_out_ptr,
+    v_out_ptr,
+    num_und,
+    und_row_stride_k,
+    und_row_stride_v,
+    gen_row_stride_k,
+    gen_row_stride_v,
+    ROW: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    row = tl.program_id(0)
+    source = tl.load(index_ptr + row).to(tl.int64)
+    cols = tl.arange(0, BLOCK)
+    mask = cols < ROW
+    if source < num_und:
+        keys = tl.load(k_und_ptr + source * und_row_stride_k + cols, mask=mask)
+        values = tl.load(v_und_ptr + source * und_row_stride_v + cols, mask=mask)
+    else:
+        keys = tl.load(k_ptr + (source - num_und) * gen_row_stride_k + cols, mask=mask)
+        values = tl.load(v_ptr + (source - num_und) * gen_row_stride_v + cols, mask=mask)
+    destination = row.to(tl.int64) * ROW + cols
+    tl.store(k_out_ptr + destination, keys, mask=mask)
+    tl.store(v_out_ptr + destination, values, mask=mask)
+
+
+def _rows(tensor: torch.Tensor) -> torch.Tensor:
+    """``[n, H, D]`` with each row's ``H*D`` elements contiguous (row stride free)."""
+    if tensor.shape[0] and (tensor.stride(2) != 1 or tensor.stride(1) != tensor.shape[2]):
+        tensor = tensor.contiguous()
+    return tensor
+
+
+def gather_mixed_kv(
+    k_und: torch.Tensor, v_und: torch.Tensor, k: torch.Tensor, v: torch.Tensor, index: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Rows of ``cat([k_und, k])`` and ``cat([v_und, v])`` at ``index``, in one launch."""
+    k_und, v_und, k, v = (_rows(tensor) for tensor in (k_und, v_und, k, v))
+    row = k.shape[1] * k.shape[2]
+    k_out = torch.empty((index.numel(), *k.shape[1:]), dtype=k.dtype, device=k.device)
+    v_out = torch.empty_like(k_out)
+    if index.numel():
+        _gather_mixed_kv_kernel[(index.numel(),)](
+            k_und,
+            v_und,
+            k,
+            v,
+            index,
+            k_out,
+            v_out,
+            k_und.shape[0],
+            k_und.stride(0),
+            v_und.stride(0),
+            k.stride(0),
+            v.stride(0),
+            ROW=row,
+            BLOCK=triton.next_power_of_2(row),
+        )
+    return k_out, v_out

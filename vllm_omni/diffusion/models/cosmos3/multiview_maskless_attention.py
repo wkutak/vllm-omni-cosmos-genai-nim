@@ -25,8 +25,11 @@ from typing import Any
 import torch
 import torch.nn.functional as F
 
+from . import multiview_maskless_plan
 from .multiview_flex_attention import MultiviewAttentionContext
 from .multiview_maskless_plan import (
+    KEYS_MIXED,
+    KEYS_UND,
     META_GEN_TOKENS,
     META_IDENTITY_K,
     META_IDENTITY_Q,
@@ -259,6 +262,17 @@ def _merge_step_for(device: torch.device) -> Callable[..., tuple[torch.Tensor, t
     return _compiled_merge_step
 
 
+def _gather_mixed_keys(
+    k_und: torch.Tensor, v_und: torch.Tensor, k: torch.Tensor, v: torch.Tensor, index: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Rows of the ``[UND | GEN]`` key/value stream at ``index`` (folded caption + same-view pass)."""
+    if index.device.type == "cuda":
+        from .multiview_maskless_merge import gather_mixed_kv
+
+        return gather_mixed_kv(k_und, v_und, k, v, index)
+    return torch.cat([k_und, k]).index_select(0, index), torch.cat([v_und, v]).index_select(0, index)
+
+
 def _use_fused_merge(device: torch.device) -> bool:
     if MERGE_IMPL not in MERGE_IMPLS:
         raise ValueError(f"{COSMOS3_MASKLESS_MERGE_ENV}={MERGE_IMPL!r} is not one of {MERGE_IMPLS}.")
@@ -312,15 +326,18 @@ def _maskless_attention_impl(
             ]
             meta_values = meta.tolist()
             max_seqlen_q, max_seqlen_k = int(meta_values[META_MAX_SEQLEN_Q]), int(meta_values[META_MAX_SEQLEN_K])
-            keys_from_und = bool(meta_values[META_KEYS_FROM_UND])
+            key_stream = int(meta_values[META_KEYS_FROM_UND])
             identity_q, identity_k = bool(meta_values[META_IDENTITY_Q]), bool(meta_values[META_IDENTITY_K])
             # Actual heads here are already partitioned by TP and Ulysses.
             validate_indexing([max_seqlen_q], heads, head_dim)
             validate_indexing([max_seqlen_k], k.shape[2], head_dim)
-            keys, values = (k_und[0], v_und[0]) if keys_from_und else (k[0], v[0])
             queries = q[0] if identity_q else q[0].index_select(0, q_index)
-            if not identity_k:
-                keys, values = keys.index_select(0, k_index), values.index_select(0, k_index)
+            if key_stream == KEYS_MIXED:
+                keys, values = _gather_mixed_keys(k_und[0], v_und[0], k[0], v[0], k_index)
+            else:
+                keys, values = (k_und[0], v_und[0]) if key_stream == KEYS_UND else (k[0], v[0])
+                if not identity_k:
+                    keys, values = keys.index_select(0, k_index), values.index_select(0, k_index)
             out, lse = kernel(
                 queries,
                 keys,
@@ -421,10 +438,11 @@ def get_maskless_plan(
 ) -> MultiviewMasklessPlan:
     """Build or retrieve the request-local plan for one CFG text length."""
     device = torch.device(device)
-    key = ("maskless", context.layout, num_und_tokens, device)
+    fold_caption = multiview_maskless_plan.FOLD_CAPTION
+    key = ("maskless", context.layout, num_und_tokens, device, fold_caption)
     plan = context.mask_cache.get(key)
     if plan is None:
-        plan = build_multiview_maskless_plan(context.layout, num_und_tokens, device)
+        plan = build_multiview_maskless_plan(context.layout, num_und_tokens, device, fold_caption=fold_caption)
         context.mask_cache[key] = plan
     return plan
 

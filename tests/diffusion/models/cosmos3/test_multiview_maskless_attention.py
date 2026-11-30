@@ -13,6 +13,7 @@ import torch
 from tests.helpers.distributed import start_collective_workers
 from tests.helpers.mark import hardware_test
 from vllm_omni.diffusion.models.cosmos3 import multiview_maskless_attention as m
+from vllm_omni.diffusion.models.cosmos3 import multiview_maskless_plan as mp
 from vllm_omni.diffusion.models.cosmos3.multiview_attention import multiview_attention
 from vllm_omni.diffusion.models.cosmos3.multiview_flex_attention import (
     MaskItem,
@@ -24,8 +25,10 @@ from vllm_omni.diffusion.models.cosmos3.multiview_flex_attention import (
     padded_multiview_flex_attention,
 )
 from vllm_omni.diffusion.models.cosmos3.multiview_maskless_plan import (
+    KEYS_MIXED,
     META_IDENTITY_K,
     META_IDENTITY_Q,
+    META_KEYS_FROM_UND,
     META_MAX_SEQLEN_K,
     META_MAX_SEQLEN_Q,
     TENSORS_PER_PASS,
@@ -115,7 +118,7 @@ def _token_pair_counts(spec, plan, num_und) -> torch.Tensor:
     for attention_pass in plan.passes:
         q_bounds = zip(attention_pass.cu_seqlens_q[:-1].tolist(), attention_pass.cu_seqlens_q[1:].tolist())
         k_bounds = zip(attention_pass.cu_seqlens_k[:-1].tolist(), attention_pass.cu_seqlens_k[1:].tolist())
-        key_offset = 0 if attention_pass.keys_from_und else num_und
+        key_offset = 0 if attention_pass.keys_from_und or attention_pass.keys_mixed else num_und
         for (qa, qb), (ka, kb) in zip(q_bounds, k_bounds, strict=True):
             assert qb > qa and kb > ka, "no empty varlen segment"
             queries = attention_pass.q_index[qa:qb]
@@ -125,26 +128,34 @@ def _token_pair_counts(spec, plan, num_und) -> torch.Tensor:
 
 
 @pytest.mark.cpu
+@pytest.mark.parametrize("fold_caption", [False, True])
 @pytest.mark.parametrize("window", [0.0, 0.4, 0.40001])
 @pytest.mark.parametrize(
     ("views", "controls", "lidar"),
     [(1, False, False), (1, True, True), (2, True, True), (3, False, True), (5, True, False), (4, False, False)],
 )
-def test_plan_covers_predicate_exactly_once(window: float, views: int, controls: bool, lidar: bool) -> None:
+def test_plan_covers_predicate_exactly_once(
+    window: float, views: int, controls: bool, lidar: bool, fold_caption: bool
+) -> None:
     spec = layout(views=views, controls=controls, lidar=lidar, window=window)
     num_und = sum(spec.caption_lengths)
-    plan = build_multiview_maskless_plan(spec, num_und, "cpu")
+    plan = build_multiview_maskless_plan(spec, num_und, "cpu", fold_caption=fold_caption)
 
     assert torch.equal(_token_pair_counts(spec, plan, num_und), predicate_mask(spec, num_und).to(torch.int64))
 
     same_view, caption = plan.passes[0], plan.passes[-1]
     assert same_view.name == "same_view" and not same_view.keys_from_und
     assert same_view.q_index.numel() == spec.gen_tokens
-    assert caption.name == "caption" and caption.keys_from_und
+    assert same_view.keys_mixed == fold_caption
+    if fold_caption:
+        assert all(attention_pass.name != "caption" for attention_pass in plan.passes)
+        assert int(same_view.meta[META_KEYS_FROM_UND]) == KEYS_MIXED
+    else:
+        assert caption.name == "caption" and caption.keys_from_und
     groups = views + int(lidar)
     assert plan.num_levels == (0 if groups == 1 else plan.num_levels)
     assert plan.num_levels <= (math.ceil(math.log2(groups)) if groups > 1 else 0)
-    assert len(plan.passes) == 2 + plan.num_levels
+    assert len(plan.passes) == (1 if fold_caption else 2) + plan.num_levels
     for attention_pass in plan.passes:
         assert torch.unique(attention_pass.q_index).numel() == attention_pass.q_index.numel()
         q_lengths = attention_pass.cu_seqlens_q.diff().tolist()
@@ -157,7 +168,9 @@ def test_plan_covers_predicate_exactly_once(window: float, views: int, controls:
     # contiguous: no control items, or a single camera view (control and target
     # items of one view follow each other in the packed stream).
     identity = (not controls) or views == 1
-    assert bool(same_view.meta[META_IDENTITY_Q]) == bool(same_view.meta[META_IDENTITY_K]) == identity
+    assert bool(same_view.meta[META_IDENTITY_Q]) == identity
+    # Folded keys are the whole [UND | GEN] stream in order only for a single view group.
+    assert bool(same_view.meta[META_IDENTITY_K]) == (identity and (not fold_caption or groups == 1))
     assert len(plan.flatten()) == TENSORS_PER_PASS * len(plan.passes)
 
 
@@ -184,7 +197,7 @@ def test_plan_marks_only_caption_keys_dynamic() -> None:
     plan = build_multiview_maskless_plan(spec, sum(spec.caption_lengths), "cpu")
     for attention_pass in plan.passes:
         dynamic: set[int] = getattr(attention_pass.k_index, "_dynamo_dynamic_indices", set())
-        assert dynamic == ({0} if attention_pass.keys_from_und else set())
+        assert dynamic == ({0} if attention_pass.keys_from_und or attention_pass.keys_mixed else set())
         assert not getattr(attention_pass.q_index, "_dynamo_dynamic_indices", set())
         assert not getattr(attention_pass.meta, "_dynamo_dynamic_indices", set())
 
@@ -262,6 +275,20 @@ def test_attention_matches_dense_reference(window: float, views: int, controls: 
     # The passes run in fp64 here, but the production merge accumulates in
     # FP32 by design (as NATTEN does), so agreement is FP32-level.
     torch.testing.assert_close(actual, dense_reference(spec, *qkv), atol=1e-6, rtol=1e-5)
+
+
+@pytest.mark.cpu
+@pytest.mark.parametrize("fold_caption", [False, True])
+def test_folded_caption_matches_dense_reference(monkeypatch: pytest.MonkeyPatch, fold_caption: bool) -> None:
+    monkeypatch.setattr(mp, "FOLD_CAPTION", fold_caption)
+    spec = layout(views=3)
+    num_und = sum(spec.caption_lengths)
+    qkv = tensors(spec, num_und)
+    context = prepared_context(spec, num_und)
+    (plan,) = context.mask_cache.values()
+    assert any(attention_pass.name == "caption" for attention_pass in plan.passes) != fold_caption
+    assert context.maskless.num_passes == len(plan.passes)
+    torch.testing.assert_close(multiview_attention(*qkv, context), dense_reference(spec, *qkv), atol=1e-6, rtol=1e-5)
 
 
 @pytest.mark.cpu
@@ -503,3 +530,18 @@ def test_cuda_fused_merge_op_is_bit_identical_to_chunked(
         fused = multiview_attention(*qkv, context)
     assert torch.equal(fused, chunked)
     torch.testing.assert_close(fused.double(), dense_reference(spec, *qkv), atol=2e-2, rtol=2e-2)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA and Triton")
+def test_cuda_gather_mixed_kv_matches_concatenated_index_select() -> None:
+    from vllm_omni.diffusion.models.cosmos3.multiview_maskless_merge import gather_mixed_kv
+
+    generator = torch.Generator(device="cuda").manual_seed(3)
+    k_und, v_und = (torch.randn(1, 37, 2, 128, device="cuda", generator=generator).bfloat16() for _ in range(2))
+    # GEN keys as a strided view, as projections produce them.
+    kv = torch.randn(1, 91, 2, 2, 128, device="cuda", generator=generator).bfloat16()
+    k, v = kv[:, :, 0], kv[:, :, 1]
+    index = torch.randperm(37 + 91, device="cuda", generator=generator)[:100]
+    keys, values = gather_mixed_kv(k_und[0], v_und[0], k[0], v[0], index)
+    assert torch.equal(keys, torch.cat([k_und[0], k[0]]).index_select(0, index))
+    assert torch.equal(values, torch.cat([v_und[0], v[0]]).index_select(0, index))
