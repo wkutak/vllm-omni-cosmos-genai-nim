@@ -448,3 +448,58 @@ def test_cuda_maskless_matches_dense_and_sparse(fa_version: int, dtype: torch.dt
         torch.testing.assert_close(maskless.double(), dense_reference(spec, *qkv), atol=tolerance, rtol=tolerance)
         triton = padded_multiview_flex_attention(*qkv, MultiviewAttentionContext(replace(spec, backend="triton"), {}))
         torch.testing.assert_close(maskless, triton, atol=tolerance, rtol=tolerance)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA and Triton")
+def test_cuda_fused_merge_pass_is_bit_identical_to_compiled_merge_step() -> None:
+    from vllm_omni.diffusion.models.cosmos3.multiview_maskless_merge import merge_pass_
+
+    generator = torch.Generator(device="cuda").manual_seed(9)
+    tokens, rows, heads, head_dim = 300, 173, 4, 128
+    acc = torch.randn(tokens, heads, head_dim, device="cuda", generator=generator)
+    acc_lse = torch.randn(tokens, heads, device="cuda", generator=generator) * 4
+    out = torch.randn(rows, heads, head_dim, device="cuda", generator=generator).bfloat16()
+    lse = torch.randn(rows, heads, device="cuda", generator=generator) * 4
+    # Absent, negligible and dominant branches.
+    lse[:8] = float("-inf")
+    lse[8:16] = torch.finfo(torch.float32).min
+    lse[16:24] = -10000
+    lse[24:32] = 10000
+    index = torch.randperm(tokens, device="cuda", generator=generator)[:rows]
+    compiled = m._merge_step_for(torch.device("cuda"))
+    expected, expected_lse = acc.clone(), acc_lse.clone()
+    merged, merged_lse = compiled(expected[index], expected_lse[index], out, lse)
+    expected.index_copy_(0, index, merged)
+    expected_lse.index_copy_(0, index, merged_lse)
+
+    actual, actual_lse = acc.clone(), acc_lse.clone()
+    merge_pass_(actual, actual_lse, out, lse, index, seed=False)
+    assert torch.equal(actual, expected) and torch.equal(actual_lse, expected_lse)
+
+    identity, identity_lse = acc.clone(), acc_lse.clone()
+    merge_pass_(identity, identity_lse, out, lse, None, seed=False)
+    merged, merged_lse = compiled(acc[:rows], acc_lse[:rows], out, lse)
+    assert torch.equal(identity[:rows], merged) and torch.equal(identity_lse[:rows], merged_lse)
+    assert torch.equal(identity[rows:], acc[rows:])
+
+    seeded, seeded_lse = torch.zeros_like(acc), torch.zeros_like(acc_lse)
+    merge_pass_(seeded, seeded_lse, out, lse, index, seed=True)
+    assert torch.equal(seeded[index], out.float()) and torch.equal(seeded_lse[index], lse)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA and Triton")
+@pytest.mark.parametrize(("views", "controls", "lidar"), [(1, False, False), (3, True, True)])
+def test_cuda_fused_merge_op_is_bit_identical_to_chunked(
+    monkeypatch: pytest.MonkeyPatch, views: int, controls: bool, lidar: bool
+) -> None:
+    spec = layout(views=views, controls=controls, lidar=lidar)
+    num_und = sum(spec.caption_lengths)
+    qkv = tensors(spec, num_und, dtype=torch.bfloat16, head_dim=128, kv_heads=2, device="cuda")
+    context = prepared_context(spec, num_und, device="cuda")
+    with torch.inference_mode():
+        monkeypatch.setattr(m, "MERGE_IMPL", "chunked")
+        chunked = multiview_attention(*qkv, context)
+        monkeypatch.setattr(m, "MERGE_IMPL", "fused")
+        fused = multiview_attention(*qkv, context)
+    assert torch.equal(fused, chunked)
+    torch.testing.assert_close(fused.double(), dense_reference(spec, *qkv), atol=2e-2, rtol=2e-2)
