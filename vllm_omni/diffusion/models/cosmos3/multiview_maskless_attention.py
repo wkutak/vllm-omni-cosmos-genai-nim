@@ -16,6 +16,7 @@ production; a pure-torch kernel serves CPU tests.
 
 import logging
 import math
+import os
 from collections.abc import Callable
 from dataclasses import dataclass, replace
 from functools import cache
@@ -41,6 +42,12 @@ logger = logging.getLogger(__name__)
 
 #: Rows merged per step: bounds the FP32 temporaries to a few hundred MiB.
 MERGE_CHUNK_SIZE = 8192
+#: Merge implementation on CUDA: ``fused`` (one Triton launch per pass, in place,
+#: bit-identical to ``chunked``) or ``chunked`` (gather, compiled ``merge_step``,
+#: scatter per chunk).  CPU always runs ``chunked``.
+COSMOS3_MASKLESS_MERGE_ENV = "VLLM_OMNI_COSMOS3_MASKLESS_MERGE"
+MERGE_IMPLS = ("fused", "chunked")
+MERGE_IMPL = os.environ.get(COSMOS3_MASKLESS_MERGE_ENV, "fused")
 _INT32_LIMIT = 2**31
 
 PassKernel = Callable[..., tuple[torch.Tensor, torch.Tensor]]
@@ -252,6 +259,12 @@ def _merge_step_for(device: torch.device) -> Callable[..., tuple[torch.Tensor, t
     return _compiled_merge_step
 
 
+def _use_fused_merge(device: torch.device) -> bool:
+    if MERGE_IMPL not in MERGE_IMPLS:
+        raise ValueError(f"{COSMOS3_MASKLESS_MERGE_ENV}={MERGE_IMPL!r} is not one of {MERGE_IMPLS}.")
+    return device.type == "cuda" and MERGE_IMPL == "fused"
+
+
 def _maskless_attention_impl(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -281,7 +294,11 @@ def _maskless_attention_impl(
         raise ValueError("Maskless attention requires an integral GQA ratio.")
     heads, head_dim = q.shape[2], q.shape[3]
     kernel = get_pass_kernel(kernel_name)
-    merge = _merge_step_for(q.device)
+    fused = _use_fused_merge(q.device)
+    if fused:
+        from .multiview_maskless_merge import merge_pass_
+    else:
+        merge = _merge_step_for(q.device)
     # Preserve the caller's tensor mode: HSDP/offload use no_grad() and need
     # outputs with version counters.  Only the passes and the accumulators are
     # inference-mode temporaries.
@@ -320,7 +337,14 @@ def _maskless_attention_impl(
                     f"Maskless pass kernel returned output {tuple(out.shape)} and LSE {tuple(lse.shape)} "
                     f"for {rows} rows × {heads} heads × {head_dim}."
                 )
-            if acc is None:
+            if fused:
+                if acc is None:
+                    # The same-view pass covers every row and seeds the accumulators.
+                    acc = torch.empty((planned_tokens, heads, head_dim), dtype=torch.float32, device=q.device)
+                    acc_lse = torch.empty((planned_tokens, heads), dtype=torch.float32, device=q.device)
+                assert acc_lse is not None
+                merge_pass_(acc, acc_lse, out, lse, None if identity_q else q_index, seed=index == 0)
+            elif acc is None:
                 # The same-view pass covers every row and seeds the accumulators.
                 acc = torch.empty((planned_tokens, heads, head_dim), dtype=torch.float32, device=q.device)
                 acc_lse = torch.empty((planned_tokens, heads), dtype=torch.float32, device=q.device)
@@ -348,9 +372,13 @@ def _maskless_attention_impl(
                         acc_lse.index_copy_(0, gather, merged_lse)
             del out, lse
         assert acc is not None
-        for start in range(0, planned_tokens, MERGE_CHUNK_SIZE):
-            chunk = slice(start, start + MERGE_CHUNK_SIZE)
-            result[0, chunk].copy_(acc[chunk])
+        if fused:
+            # One cast launch; the copy needs no temporary.
+            result[0].copy_(acc)
+        else:
+            for start in range(0, planned_tokens, MERGE_CHUNK_SIZE):
+                chunk = slice(start, start + MERGE_CHUNK_SIZE)
+                result[0, chunk].copy_(acc[chunk])
     return result
 
 
