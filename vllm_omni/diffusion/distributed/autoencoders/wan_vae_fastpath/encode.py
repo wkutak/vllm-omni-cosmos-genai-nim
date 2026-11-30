@@ -7,7 +7,7 @@ from __future__ import annotations
 import torch
 from diffusers.models.autoencoders.autoencoder_kl_wan import patchify
 
-from .forwards import CFG_ATTR
+from .forwards import CFG_ATTR, release_probe_memory
 
 
 def can_encode_frames(vae, x: torch.Tensor) -> bool:
@@ -67,3 +67,4 @@ def encode_frames(vae, x: torch.Tensor) -> torch.Tensor:
         return vae.quant_conv(output)
     finally:
         vae.clear_cache()
+        release_probe_memory()

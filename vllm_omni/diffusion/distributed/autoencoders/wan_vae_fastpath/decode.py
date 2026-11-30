@@ -7,6 +7,8 @@ from __future__ import annotations
 import torch
 from diffusers.models.autoencoders.autoencoder_kl_wan import unpatchify
 
+from .forwards import release_probe_memory
+
 
 def decode_frames(vae, z: torch.Tensor) -> torch.Tensor:
     """``AutoencoderKLWan._decode``'s frame loop, writing every chunk straight into the result.
@@ -58,6 +60,7 @@ def decode_frames(vae, z: torch.Tensor) -> torch.Tensor:
         expected = None if output is None else output.shape[2]
         raise RuntimeError(f"Wan decoder produced {offset} frames, expected {expected}")
     vae.clear_cache()
+    release_probe_memory()
     return output
 
 

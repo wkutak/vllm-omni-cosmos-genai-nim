@@ -334,6 +334,26 @@ def reset_probe_stats() -> None:
     _PROBE_STATS.clear()
 
 
+# Devices on which a probe ran since the last release_probe_memory(). Probes run only on the first call of a
+# shape, so this is empty in steady state.
+_PROBED_DEVICES: set[torch.device] = set()
+
+
+def release_probe_memory() -> None:
+    """Return the allocator segments that first-call probes grew, once per encode/decode that probed.
+
+    A probe holds full-size random inputs and outputs (GiBs at video shapes). They are freed when the probe
+    returns, but the caching allocator keeps their segments for the life of the process. Steady-state calls
+    probe nothing and skip this.
+    """
+    while _PROBED_DEVICES:
+        device = _PROBED_DEVICES.pop()
+        try:
+            torch.get_device_module(device).empty_cache()
+        except Exception:  # backend without a caching allocator API
+            logger.debug("empty_cache after Wan VAE probes is not available on %s", device, exc_info=True)
+
+
 def _log_probe_skipped(conv: nn.Module, x: torch.Tensor) -> None:
     logger.info_once(
         "Not enough free device memory to verify the fast path for %s %s; using the reference formulation for "
@@ -469,6 +489,7 @@ def _equal_on_random_operands(
         _PROBE_STATS["declined_memory"] += 1
         return None
     fan_in_std = weight[0].numel() ** -0.5
+    _PROBED_DEVICES.add(weight.device)
     try:
         equal = True
         for seed in range(_PROBE_SEED, _PROBE_SEED + _PROBE_TRIALS):

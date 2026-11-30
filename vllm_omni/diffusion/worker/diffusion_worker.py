@@ -813,15 +813,45 @@ class DiffusionWorker:
         from flashinfer.autotuner import AutoTuner, autotune
 
         tuner = AutoTuner.get()
+        seq_before = getattr(tuner, "_dirty_seq", None)
         with autotune(tune_mode=True):
             yield
         # The forward returned, so this composition is covered; a raising forward leaves it uncovered.
         if commit is not None:
             self.__dict__.setdefault("_flashinfer_tuned_signatures", set()).add(commit)
+        dirty = bool(getattr(tuner, "_dirty", False))
+        # ``_dirty`` can stay set from an earlier session whose save failed; the sequence number (when this
+        # FlashInfer has it) tells whether this session profiled anything.
+        profiled = dirty if seq_before is None else getattr(tuner, "_dirty_seq", seq_before) != seq_before
         # Only shapes that missed the cache were profiled; persist them for the next start.
-        if getattr(tuner, "_dirty", False):
+        if dirty:
             os.makedirs(os.path.dirname(cache_path), exist_ok=True)
             tuner.save_configs(cache_path)
+        if profiled:
+            self._release_flashinfer_tuning_memory()
+
+    def _release_flashinfer_tuning_memory(self) -> None:
+        """Return the allocator segments that FlashInfer's profiling inputs left cached.
+
+        Profiling allocates random inputs and outputs for every candidate tactic (several GiB at video
+        shapes). The caching allocator keeps those segments after the session, so device memory stays at
+        the tuning peak for the life of the process. This runs once per session that profiled at least
+        one new tactic, so steady-state forwards (cache hits) never pay for it.
+        """
+        try:
+            current_omni_platform.synchronize()
+            reserved_before = current_omni_platform.memory_reserved()
+            current_omni_platform.empty_cache()
+            reserved_after = current_omni_platform.memory_reserved()
+        except Exception:
+            logger.warning("Failed to release device memory after FlashInfer autotune", exc_info=True)
+            return
+        logger.info(
+            "Worker %d: released cached device memory after FlashInfer autotune: reserved %.2f GiB -> %.2f GiB",
+            self.rank,
+            reserved_before / GiB_bytes,
+            reserved_after / GiB_bytes,
+        )
 
     def load_model(self, load_format: str = "default", custom_pipeline_name: str | None = None, **kwargs) -> None:
         """Load the diffusion model using DiffusionModelRunner."""
